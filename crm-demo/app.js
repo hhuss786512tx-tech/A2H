@@ -140,6 +140,7 @@
 
   // ---------- nav ----------
   const VIEWS = [
+    ["live", "Try it live", I.spark, () => ""],
     ["pipeline", "Pipeline", I.pipeline, () => deals.filter((d) => openStages.includes(d.stage)).length],
     ["contacts", "Contacts", I.contacts, () => deals.length],
     ["visitors", "Website visitors", I.visitors, () => deals.filter((d) => d.visit).length + D.anonymous.length],
@@ -458,6 +459,7 @@
     if (d.chat) ev.push({ t: d.chat.at, cls: "chat", ico: I.chat, title: "Website chat", body: `Asked about ${esc(d.chat.topic.toLowerCase())} on <span class="mono">${esc(d.chat.page)}</span>. Lead captured by the assistant.<details class="more"><summary>Read chat</summary><div class="thread">${bubbles(d.chat.messages)}</div></details>` });
     if (d.form) ev.push({ t: d.created, cls: "form", ico: d.source === "Meta lead ad" ? I.meta : I.form, title: d.form.name, body: d.form.answers.map(([q, a]) => `<div><span class="muted">${esc(q)}:</span> ${esc(a)}</div>`).join("") });
     if (!d.call && !d.chat && !d.form) ev.push({ t: d.created, cls: "", ico: I.plus, title: `Added as a ${d.source.toLowerCase()}`, body: "" });
+    if (d.reply) ev.push({ t: d.created * 0.4, cls: "call", ico: I.send, title: `Instant reply sent by ${d.reply.channel} · ${d.reply.seconds}s after the lead came in`, body: `<div class="msg">${esc(d.reply.body)}</div><div class="muted" style="margin-top:6px">${d.followups.length} follow-ups queued. They stop when ${esc(d.name.split(" ")[0])} books or replies.</div>` });
     if (d.notes) ev.push({ t: d.created - 1, cls: "", ico: I.note, title: "Note", body: esc(d.notes) });
     if (d.stage !== "new") ev.push({ t: Math.max(d.created - 24, 1), cls: "", ico: I.stage, title: `Stage changed to ${stageLabel(d.stage)}`, body: d.lostReason ? "Reason: " + esc(d.lostReason) : "" });
     if (d.source === "Meta lead ad" && ["scheduled", "booked", "completed"].includes(d.stage)) ev.push({ t: Math.max(d.created - 24.01, 0.5), cls: "form", ico: I.meta, title: `Sent '${stageLabel(d.stage)}' to Meta`, body: "So the ads learn which leads book jobs, not just which ones fill in forms." });
@@ -541,8 +543,240 @@
     toast(`${d.name} moved to ${stageLabel(stage)}. Demo only, resets on reload.`);
   }
 
+  // ---------- try it live ----------
+  // A visitor chats with the website assistant (or sends the quote form) and
+  // the right-hand column shows what the system does with that lead. Answers
+  // are scripted in the browser: nothing typed here is sent anywhere.
+  const TOPICS = [
+    { re: /pier|beam|floor|slop|bounc|sag|level/i, service: "Pier and beam leveling", label: "your floors", a: "Sloping or bouncy floors usually come from piers that have settled or shifted. Pier and beam leveling is one of our main services, and the inspection is free." },
+    { re: /water|drain|pool|flood|crawl|rain|gutter|leak/i, service: "Drainage check", label: "the water near your foundation", a: "Water sitting against the house is one of the main causes of foundation trouble, and drainage work usually fixes it. The drainage check is free." },
+    { re: /crack|door|stick|slab|foundation|settl|wall|brick/i, service: "Foundation inspection", label: "the cracks you're seeing", a: "Cracks over doors, and doors that start sticking, usually mean the foundation has moved a little. It's worth a look before it gets worse, and the inspection is free." },
+  ];
+  const FAQS = [
+    { re: /price|cost|how much|quote|estimate|expens|\$/i, a: "It depends on what the inspector finds, so I can't give a fair number in chat. The inspection is free and you get a written quote on site, with no obligation." },
+    { re: /financ|payment|monthly|afford/i, a: "Yes, financing is available. The inspector goes over the options with you on site." },
+    { re: /hour|open|close|weekend|saturday|sunday/i, a: "The office is open Monday to Friday, 8 AM to 6 PM. I'm here around the clock, so I can take your details now and the office picks it up first thing." },
+    { re: /area|where|come out|serve|locat|austin|round rock|cedar park|pflugerville|georgetown|leander|hutto|kyle/i, a: "We cover Round Rock, Austin, Cedar Park, Pflugerville, Georgetown, Leander and Hutto. If you're just outside that, the office can confirm." },
+    { re: /warrant|guarantee|licens|insur/i, a: "Repairs come with a written warranty. The inspector brings the details with your quote." },
+  ];
+  const GREETING = "Hi, I'm the Bluestem assistant. Ask me about cracks, sloping floors, drainage or pricing, or I can set up a free inspection.";
+  const PROBLEMS = ["Cracks in walls or over doors", "Sloping or bouncy floors", "Water pooling near the house", "Something else"];
+  const freshLive = (keep) => ({ tab: keep ? keep.tab : "chat", n: keep ? keep.n : 0, msgs: [["bot", GREETING]], stage: "open", lead: {}, topic: null, urgent: false, typing: false, steps: [], dealId: null, run: (keep ? keep.run : 0) + 1 });
+  let live = freshLive();
+
+  const cleanName = (s) => s.replace(/[^A-Za-zÀ-ɏ' -]/g, " ").replace(/'/g, "’").split(/\s+/).filter((w) => /^[A-Za-z\u00C0-\u024F]{2}/.test(w)).slice(0, 3)
+    .map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+  function parseContact(text) {
+    const out = {};
+    const em = text.match(/(?:^|[\s,;:])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?=$|[\s,;])/);
+    if (em) out.email = em[1];
+    const ph = text.replace(/\D/g, "").match(/^1?(\d{3})(\d{3})(\d{4})$/) || (text.match(/\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "").match(/^(\d{3})(\d{3})(\d{4})$/);
+    if (ph) out.phone = `(${ph[1]}) ${ph[2]}-${ph[3]}`;
+    let rest = text.replace(/[^\s@,;]+@[^\s@,;]+/g, " ").replace(/[\d().+-]{7,}/g, " ");
+    rest = rest.replace(/\b(my name is|my name's|name is|i am|i'm|im|this is|it's|its|hi|hello|hey|and|my|number|phone|cell|email|is|at|call me|reach me|text me|you can|the|best|thanks|thank you|please)\b/gi, " ");
+    const words = rest.replace(/[^A-Za-z\u00C0-\u024F' -]/g, " ").split(/\s+/).filter((w) => /[A-Za-z\u00C0-\u024F]/.test(w));
+    const name = cleanName(rest);
+    if (words.length >= 1 && words.length <= 3 && name.length >= 2 && !/\b(yes|yeah|sure|ok|okay|no|nope)\b/i.test(name)) out.name = name;
+    return out;
+  }
+
+  function liveBot(text, after) {
+    const run = live.run;
+    live.typing = true;
+    liveSync();
+    setTimeout(() => {
+      if (live.run !== run) return;
+      live.typing = false;
+      live.msgs.push(["bot", text]);
+      liveSync();
+      if (after) after();
+    }, 650);
+  }
+
+  function liveSend(raw) {
+    const text = String(raw || "").trim().slice(0, 300);
+    if (!text || live.typing) return;
+    live.msgs.push(["visitor", text]);
+    const topic = TOPICS.find((t) => t.re.test(text));
+    if (topic && !live.topic) live.topic = topic;
+    const got = parseContact(text);
+    const hasContact = got.phone || got.email;
+    const L = live.lead;
+
+    if (live.stage === "captured") {
+      const f = FAQS.find((x) => x.re.test(text));
+      return liveBot(f ? f.a : "The office has your details and will be in touch. Anything else I can answer?");
+    }
+    if (live.stage === "ask" || hasContact || ((L.phone || L.email) && got.name)) {
+      if (live.stage === "ask" && !hasContact && /^(no|nah|nope|not now|no thanks|never mind)\b/i.test(text)) {
+        live.stage = "open";
+        return liveBot("No problem. I'm here if you change your mind.");
+      }
+      if (live.stage === "ask" && !hasContact) {
+        const q = FAQS.find((x) => x.re.test(text)) || (topic && { a: topic.a });
+        if (q) return liveBot(q.a + " What's your name and the best number, and I'll set up the inspection?");
+      }
+      if (got.phone) L.phone = got.phone;
+      if (got.email) L.email = got.email;
+      if (got.name) L.name = got.name;
+      if (L.name && (L.phone || L.email)) {
+        live.stage = "captured";
+        const first = L.name.split(" ")[0];
+        return liveBot(`Thanks ${first}. I've passed this to the office. You'll get a message in about a minute with a link to pick an inspection time.`, () => captureLead("Website chat"));
+      }
+      if (L.name || L.phone || L.email) {
+        live.stage = "ask";
+        return liveBot(L.name ? `Thanks ${L.name.split(" ")[0]}. What's the best phone number or email for you?` : "Thanks. And your name?");
+      }
+    }
+    if (/urgent|emergency|asap|right now|today|tonight|flood/i.test(text)) {
+      live.urgent = true;
+      live.stage = "ask";
+      return liveBot("That sounds urgent. Give me your name and the best number, and I'll flag it for the office as a same-day request.");
+    }
+    const faq = FAQS.find((x) => x.re.test(text));
+    if (faq) return liveBot(faq.a + " Want me to set up a free inspection?");
+    if (topic) return liveBot(topic.a + " Want me to set one up?");
+    if (/^(yes|yeah|yep|yup|sure|ok|okay|please|sounds good)\b|book|schedul|set (it|one) up|inspection|appointment|call me|someone call/i.test(text)) {
+      live.stage = "ask";
+      return liveBot("Great. What's your name and the best number to reach you?");
+    }
+    liveBot("I can help with cracks, sloping floors, drainage, pricing and our service area, or set up a free inspection. What's going on at your place?");
+  }
+
+  function liveForm(form) {
+    const f = new FormData(form);
+    const name = cleanName(String(f.get("name") || ""));
+    const rawEmail = String(f.get("email") || "").trim();
+    const got = { phone: parseContact(String(f.get("phone") || "")).phone, email: parseContact(rawEmail).email };
+    if (!name) return toast("Add a name to send the form.");
+    if (rawEmail && got.email !== rawEmail) return toast("That email doesn't look right. Check it, or leave it empty and add a phone number.");
+    if (!got.phone && !got.email) return toast("Add a 10-digit phone number or an email to send the form.");
+    const problem = PROBLEMS.includes(f.get("problem")) ? f.get("problem") : PROBLEMS[0];
+    live.lead = { name, phone: got.phone, email: got.email };
+    live.topic = TOPICS.find((t) => t.re.test(problem)) || TOPICS[2];
+    live.problem = problem;
+    live.stage = "captured";
+    captureLead("Web form");
+    render();
+  }
+
+  function captureLead(source) {
+    const L = live.lead;
+    const topic = live.topic || TOPICS[2];
+    const first = L.name.split(" ")[0];
+    const id = "t" + ++live.n;
+    const channel = L.email ? "email" : "text";
+    const seconds = 34 + Math.floor(Math.random() * 12);
+    const body = `Hi ${first}, this is Bluestem Foundation Repair. Thanks for reaching out about ${topic.label}. The next step is a free inspection. Pick a time that suits you here: bluestemfoundation.example/book\n\nIf it's urgent, call (512) 555-0100 and the office will pick up. You can also reply to this message.`;
+    const d = {
+      id, name: L.name, phone: L.phone || "Not given", email: L.email || "", city: "Round Rock", zip: "78664",
+      source, stage: "new", service: topic.service, value: 0, temp: live.urgent ? "hot" : "warm", urgency: live.urgent ? "Immediate" : "This week", created: 0.02,
+      next: { label: "Follow-up 1 if no booking", at: -20 },
+      reply: { channel, seconds, body },
+      followups: [["Tomorrow morning", `"Hi ${first}, still want that free inspection? Here is the link again."`], ["Day 3", "A short note with two open times this week."], ["Day 7", "A last check-in, then the sequence stops."]],
+      visit: { referrer: "Direct", query: "", device: window.innerWidth <= 860 ? "Mobile" : "Desktop", pages: [["/", "Bluestem Foundation Repair", 48]], converted: source === "Web form" ? "Submitted the inspection form" : "Started a chat" },
+    };
+    if (source === "Website chat") d.chat = { at: 0.02, topic: topic.service, page: "/", messages: live.msgs.map((m) => m.slice()) };
+    else d.form = { name: "Website form: Free inspection", answers: [["Problem", live.problem], ["Sent from", "Home page"]] };
+    deals.unshift(d);
+    byId[id] = d;
+    tasks.push({ id: "t-" + id, contact: id, title: `Call ${first} to confirm an inspection time`, due: -3, auto: false, done: false });
+    live.dealId = id;
+
+    const run = live.run;
+    const contact = [L.phone, L.email].filter(Boolean).join(" · ");
+    const queue = [
+      [0, "0:00", "Lead captured", `${esc(L.name)} · ${esc(contact)}`],
+      [700, "0:02", "Added to the pipeline", `A card in New, with the ${source === "Web form" ? "form answers" : "whole chat"} attached. <button class="link-btn" data-deal="${id}">Open the contact</button>`],
+      [1500, "0:03", "Office alerted", `An email to the office: who it is, what they asked${live.urgent ? ", marked urgent" : ""}, and a task to call ${esc(first)}.`],
+      [2700, "0:" + seconds, `Instant reply sent by ${channel}`, `<div class="msg">${esc(body)}</div><p class="note">${channel === "email" ? "The same reply goes out by text once the business number is registered with the phone carriers." : "Text replies switch on once the business number is registered with the phone carriers. Until then, leads who leave an email get this reply by email."}</p>`],
+      [3700, "0:" + (seconds + 1), "Follow-ups queued", `<ul class="fu">${d.followups.map(([w, x]) => `<li><strong>${w}</strong> ${esc(x)}</li>`).join("")}</ul><p class="note">They stop the moment ${esc(first)} books or replies.</p>`],
+    ];
+    queue.forEach(([ms, clock, title, html]) => setTimeout(() => {
+      if (live.run !== run) return;
+      live.steps.push({ clock, title, html });
+      renderNav();
+      liveSync();
+    }, ms));
+  }
+
+  function liveReset() {
+    live = freshLive(live);
+    render();
+    toast("Ready for another test lead. Earlier ones stay in the pipeline until you reload.");
+  }
+
+  const LIVE_STEPS = ["Lead captured", "Added to the pipeline", "Office alerted", "Instant reply sent", "Follow-ups queued"];
+  function liveThread() {
+    return bubbles(live.msgs) + (live.typing ? '<div class="bubble bot typing" aria-label="Assistant is typing"><i></i><i></i><i></i></div>' : "") +
+      (live.stage === "captured" && live.dealId && live.tab === "chat" ? `<span class="capture">${I.check}Lead captured: ${esc(live.lead.name)}</span>` : "");
+  }
+  function liveChips() {
+    if (live.stage === "captured") return "";
+    const list = live.stage === "ask"
+      ? [live.lead.name ? "512-555-0100" : "Sam Rivera, 512-555-0100"]
+      : live.msgs.length < 3 ? ["I have cracks over my doors", "How much does it cost?", "Do you come out to Cedar Park?"] : ["Yes, set up an inspection", "Do you offer financing?"];
+    return list.map((c) => `<button type="button" class="chip-btn" data-live-chip="${esc(c)}">${esc(c)}</button>`).join("");
+  }
+  function liveFeed() {
+    const done = live.steps.length;
+    const rows = LIVE_STEPS.map((label, i) => {
+      const s = live.steps[i];
+      return s
+        ? `<li class="lstep done"><span class="n">${I.check}</span><div><div class="lhead"><strong>${s.title}</strong><span class="mono">${s.clock}</span></div><div class="lbody">${s.html}</div></div></li>`
+        : `<li class="lstep"><span class="n">${i + 1}</span><div><div class="lhead"><strong>${label}</strong></div></div></li>`;
+    }).join("");
+    const foot = done === LIVE_STEPS.length
+      ? `<div class="live-done"><p>That lead is now in Pipeline, Contacts, ${live.dealId && byId[live.dealId].chat ? "Chats, " : ""}Website visitors and Tasks.</p><div class="dr-actions" style="margin:0"><button class="btn primary" data-view="pipeline">${I.pipeline}See it on the board</button><button class="btn" data-live-reset>Run another</button></div></div>`
+      : `<p class="note">${done ? "Working…" : "Chat with the assistant or send the form. Each step lights up as the system does it."}</p>`;
+    return `<ol class="lsteps">${rows}</ol>${foot}`;
+  }
+  function liveSync() {
+    if (view !== "live") return;
+    const th = $("#live-thread");
+    if (th) { th.innerHTML = liveThread(); th.scrollTop = th.scrollHeight; }
+    const ch = $("#live-chips");
+    if (ch) ch.innerHTML = liveChips();
+    const fd = $("#live-feed");
+    if (fd) fd.innerHTML = liveFeed();
+    const inp = $("#live-in");
+    if (inp) inp.placeholder = live.stage === "ask" ? "Your name and number" : live.stage === "captured" ? "Ask anything else" : "Type a question";
+  }
+
+  function vLive() {
+    const tabs = `<div class="seg" role="group" aria-label="How the lead arrives">${[["chat", "Website chat"], ["form", "Quote form"]].map(([k, l]) => `<button data-live-tab="${k}" aria-pressed="${live.tab === k}">${l}</button>`).join("")}</div>`;
+    const sent = live.stage === "captured" && live.dealId && !byId[live.dealId].chat;
+    const chat = `<div class="thread live-thread" id="live-thread" aria-live="polite">${liveThread()}</div>
+      <div class="live-chips" id="live-chips">${liveChips()}</div>
+      <form class="live-input" id="live-chat-form" autocomplete="off"><label class="sr" for="live-in">Message</label><input class="input" id="live-in" maxlength="300" placeholder="Type a question"><button class="btn primary" type="submit">${I.send}Send</button></form>`;
+    const form = sent
+      ? `<div class="live-sent"><span class="capture">${I.check}Form sent by ${esc(live.lead.name)}</span><p class="muted">Watch the steps light up. This is the part the customer never sees.</p></div>`
+      : `<form class="live-form" id="live-lead-form" autocomplete="off">
+          <label>Name<input class="input" name="name" maxlength="40" placeholder="Sam Rivera" required></label>
+          <label>Phone<input class="input" name="phone" maxlength="20" inputmode="tel" placeholder="512-555-0100"></label>
+          <label>Email (optional)<input class="input" name="email" maxlength="80" inputmode="email" placeholder="sam@example.com"></label>
+          <label>What's going on?<select class="select" name="problem">${PROBLEMS.map((x) => `<option>${x}</option>`).join("")}</select></label>
+          <button class="btn primary" type="submit">${I.send}Request a free inspection</button>
+        </form>`;
+    return head("Try it live", "Be the customer. Send Bluestem a message and watch what the system does with it.", tabs) +
+      `<div class="live-grid">
+        <div class="panel site">
+          <div class="site-bar" aria-hidden="true"><i></i><i></i><i></i><span>bluestemfoundation.example</span></div>
+          <div class="site-hero"><p class="k">The customer's side</p><h2>Foundation problems? Get a free inspection.</h2><p>${live.tab === "chat" ? "The assistant on the website answers day or night." : "The quote form on the website."}</p></div>
+          ${live.tab === "chat" ? chat : form}
+          <p class="site-foot">Answers here are scripted for the demo, and nothing you type leaves this page. A live build is trained on the business's own answers.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><h2>What the system does</h2><p>The business's side, in the first minute</p></div></div>
+          <div class="live-feed" id="live-feed" aria-live="polite">${liveFeed()}</div>
+          <p class="site-foot">The demo runs faster than real time. On a live build the first reply goes out in about a minute.</p>
+        </div>
+      </div>`;
+  }
+
   // ---------- render ----------
-  const RENDER = { pipeline: vPipeline, contacts: vContacts, visitors: vVisitors, chats: vChats, tasks: vTasks, ads: vAds, reports: vReports };
+  const RENDER = { live: vLive, pipeline: vPipeline, contacts: vContacts, visitors: vVisitors, chats: vChats, tasks: vTasks, ads: vAds, reports: vReports };
   function render(enter) {
     renderNav();
     const m = $("#main");
@@ -614,12 +848,28 @@
       render();
       return toast(task.done ? "Task marked done. Demo only, resets on reload." : "Task reopened.");
     }
+    const ltab = t.closest("[data-live-tab]");
+    if (ltab) { live.tab = ltab.dataset.liveTab; return render(); }
+    const lchip = t.closest("[data-live-chip]");
+    if (lchip) return liveSend(lchip.dataset.liveChip);
+    if (t.closest("[data-live-reset]")) return liveReset();
     const vf = t.closest("[data-vf]");
     if (vf) { filters.visitors = vf.dataset.vf; return render(); }
     const ch = t.closest("[data-chat]");
     if (ch) { activeChat = ch.dataset.chat; render(); const cur = document.querySelector(`[data-chat="${activeChat}"]`); if (cur) cur.focus({ preventScroll: true }); return; }
     const deal = t.closest("[data-deal]");
     if (deal && !deal.matches("select")) return openDrawer(deal.dataset.deal);
+  });
+  document.addEventListener("submit", (e) => {
+    if (e.target.id === "live-chat-form") {
+      e.preventDefault();
+      const inp = $("#live-in");
+      const text = inp.value;
+      inp.value = "";
+      liveSend(text);
+      inp.focus({ preventScroll: true });
+    }
+    if (e.target.id === "live-lead-form") { e.preventDefault(); liveForm(e.target); }
   });
   document.addEventListener("change", (e) => {
     if (e.target.id === "stage-sel") {

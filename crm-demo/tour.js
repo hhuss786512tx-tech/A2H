@@ -21,8 +21,8 @@
     {
       view: "pipeline", target: "#nav", side: "right",
       kicker: "Navigation",
-      title: "Six screens, one sidebar",
-      body: "Pipeline, Contacts, Website visitors, Chats, Tasks and Reports. The number beside each one is a live count. When it turns red, something is overdue.",
+      title: "Every screen, one sidebar",
+      body: "Try it live, Pipeline, Contacts, Website visitors, Chats, Tasks, Ads and Reports. The number beside each one is a live count. When it turns red, something is overdue.",
     },
     {
       view: "pipeline", target: ".kpis",
@@ -83,6 +83,12 @@
       kicker: "Reports",
       title: "Month to date",
       body: "Revenue won against the goal, leads by source, calls answered by AI, close rate, and which pages leads read before reaching out. The monthly report is built from this screen.",
+    },
+    {
+      view: "live", target: ".live-grid", maxH: 440, top: true,
+      kicker: "Try it live",
+      title: "Be the customer",
+      body: "Send the website assistant a message, or fill in the quote form. The right-hand column shows what happens next: the lead is captured, a card lands in the pipeline, the office is alerted, a reply goes out in under a minute, and follow-ups are queued.",
     },
     {
       target: "#tour-start",
